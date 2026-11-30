@@ -32,23 +32,41 @@ const HERMES_DESCRIPTIONS = {
 };
 
 // Skills that cannot work from a Hermes install, with the reason. They are left out of
-// the package instead of shipping instructions that fail.
+// the package instead of shipping instructions that fail. `bullet` opens a bullet in another
+// skill that teaches the excluded workflow itself; `terms` are words only that workflow uses.
 const HERMES_EXCLUDED = {
-  'honey-gain': 'recomputes bench/results/, which only a repo checkout has',
-  'honey-px': 'assumes the agent reads a PNG page with its file-read tool; Hermes reads images ' +
-    'through a separate vision tool, and on Hermes the rendered text was misread',
+  'honey-gain': { reason: 'recomputes bench/results/, which only a repo checkout has' },
+  'honey-px': {
+    reason: 'assumes the agent reads a PNG page with its file-read tool; Hermes reads images ' +
+      'through a separate vision tool, and on Hermes the rendered text was misread',
+    bullet: '- **ultra only — image-rendered reads (PX).**',
+    terms: ['pxpipe'],
+  },
 };
 const NAMES = ALL_NAMES.filter((name) => !(name in HERMES_EXCLUDED));
 
-// A kept skill may point at an excluded one ("Guards: `honey-px`."). Such a pointer is
-// dropped from the Hermes copy; any other mention of an excluded skill fails the build,
-// so the package never sends the agent to a skill it does not ship.
-function dropExcludedPointers(name, body) {
+// The Hermes copy of a kept skill loses what belongs to an excluded skill: its pointer
+// ("Guards: `honey-px`.") and the bullet that teaches its workflow, with the bullet's indented
+// continuation lines. Any other mention of an excluded skill or its terms fails the build, so
+// the package never sends the agent down a path it leaves out.
+function dropExcluded(name, body) {
   let out = body;
-  for (const ex of Object.keys(HERMES_EXCLUDED)) {
+  for (const [ex, { reason, bullet, terms = [] }] of Object.entries(HERMES_EXCLUDED)) {
     out = out.split(` Guards: \`${ex}\`.`).join('');
-    if (new RegExp(`\\b${ex}\\b`).test(out)) {
-      throw new Error(`${name} mentions ${ex}, which the Hermes package excludes: ${HERMES_EXCLUDED[ex]}`);
+    if (bullet) {
+      const lines = out.split('\n');
+      const i = lines.findIndex((l) => l.startsWith(bullet));
+      if (i >= 0) {
+        let j = i + 1;
+        while (j < lines.length && lines[j].startsWith('  ')) j++;
+        lines.splice(i, j - i);
+        out = lines.join('\n');
+      }
+    }
+    for (const word of [ex, ...terms]) {
+      if (new RegExp(`\\b${word}\\b`, 'i').test(out)) {
+        throw new Error(`${name} mentions ${word}, from ${ex}, which the Hermes package excludes: ${reason}`);
+      }
     }
   }
   return out;
@@ -63,7 +81,7 @@ function render(name) {
   const frontmatter =
     `---\nname: ${name}\ndescription: "${desc}"\nversion: ${VERSION}\n` +
     `author: GreenPT\nlicense: MIT\nmetadata:\n  hermes:\n    tags: [token-efficiency, coding]\n---\n`;
-  return frontmatter + dropExcludedPointers(name, sourceBody(name));
+  return frontmatter + dropExcluded(name, sourceBody(name));
 }
 
 function outPath(name) {
@@ -103,7 +121,7 @@ const PLUGIN_COPIES = [
   ['hooks/honey-state.js', 'hooks/honey-state.js'],
 ];
 
-module.exports = { HERMES_DESCRIPTIONS, HERMES_EXCLUDED, NAMES, render, outPath, pluginManifest, PLUGIN_COPIES, dropExcludedPointers };
+module.exports = { HERMES_DESCRIPTIONS, HERMES_EXCLUDED, NAMES, render, outPath, pluginManifest, PLUGIN_COPIES, dropExcluded };
 
 if (require.main === module) {
   const write = (rel, text) => {

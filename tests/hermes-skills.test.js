@@ -2,12 +2,12 @@
 // The Hermes skill package (.hermes/skills/) is generated from skills/ by
 // scripts/build-hermes-skills.js. These tests fail if the committed copies are
 // stale (ruleset drift), if a description breaks Hermes's one-line <60 rule, or if a
-// shipped skill points at a skill the package leaves out.
+// shipped skill points at a skill the package leaves out or teaches its workflow.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
-const { NAMES, render, outPath, HERMES_DESCRIPTIONS, HERMES_EXCLUDED, dropExcludedPointers } = require('../scripts/build-hermes-skills');
+const { NAMES, render, outPath, HERMES_DESCRIPTIONS, HERMES_EXCLUDED, dropExcluded } = require('../scripts/build-hermes-skills');
 const { sourceBody } = require('../scripts/build-openclaw-skills');
 
 for (const name of Object.keys(HERMES_EXCLUDED)) {
@@ -25,12 +25,14 @@ for (const name of NAMES) {
 
   test(`${name}: body is the canonical skills/${name} body, minus pointers to excluded skills`, () => {
     const onDisk = fs.readFileSync(outPath(name), 'utf8').replace(/\r\n/g, '\n');
-    assert.ok(onDisk.endsWith(dropExcludedPointers(name, sourceBody(name))), 'body drifted from skills/' + name);
+    assert.ok(onDisk.endsWith(dropExcluded(name, sourceBody(name))), 'body drifted from skills/' + name);
   });
 
-  test(`${name}: never mentions a skill the Hermes package leaves out`, () => {
+  test(`${name}: never mentions a skill the Hermes package leaves out, or its terms`, () => {
     const onDisk = fs.readFileSync(outPath(name), 'utf8');
-    for (const ex of Object.keys(HERMES_EXCLUDED)) assert.ok(!new RegExp(`\\b${ex}\\b`).test(onDisk), `${name} mentions ${ex}`);
+    for (const [ex, { terms = [] }] of Object.entries(HERMES_EXCLUDED)) {
+      for (const word of [ex, ...terms]) assert.ok(!new RegExp(`\\b${word}\\b`, 'i').test(onDisk), `${name} mentions ${word}`);
+    }
   });
 
   test(`${name}: description is one line under 60 chars`, () => {
@@ -40,11 +42,16 @@ for (const name of NAMES) {
 }
 
 test('a "Guards:" pointer to an excluded skill is dropped from the Hermes copy', () => {
-  const ex = Object.keys(HERMES_EXCLUDED)[0];
-  assert.equal(dropExcludedPointers('t', `Keep this. Guards: \`${ex}\`.`), 'Keep this.');
+  assert.equal(dropExcluded('t', 'Keep this. Guards: `honey-gain`.'), 'Keep this.');
 });
 
-test('any other mention of an excluded skill fails the build', () => {
-  const ex = Object.keys(HERMES_EXCLUDED)[0];
-  assert.throws(() => dropExcludedPointers('t', `Run ${ex} first.`), new RegExp(`mentions ${ex}`));
+test("the bullet teaching an excluded skill's workflow is dropped with its continuation lines", () => {
+  const { bullet } = HERMES_EXCLUDED['honey-px'];
+  const body = `- keep one\n${bullet} Read pages\n  via the export tool.\n- keep two`;
+  assert.equal(dropExcluded('t', body), '- keep one\n- keep two');
+});
+
+test('any other mention of an excluded skill or its terms fails the build', () => {
+  assert.throws(() => dropExcluded('t', 'Run honey-gain first.'), /mentions honey-gain/);
+  assert.throws(() => dropExcluded('t', 'Run npx pxpipe-proxy export.'), /mentions pxpipe/);
 });

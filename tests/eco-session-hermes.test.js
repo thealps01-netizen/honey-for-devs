@@ -17,16 +17,19 @@ const skip = !supported && 'node:sqlite needs Node 22.13+ or 23.4+';
 
 const SCRIPT = path.join(__dirname, '..', 'scripts', 'eco-session.js');
 
-function fixtureDb() {
+// Same token columns as Hermes' sessions table. `input` scales the non-output columns so a
+// test can show they reach the estimate.
+function fixtureDb(input = 1) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'honey-eco-hermes-'));
   const file = path.join(dir, 'state.db');
   const db = new DatabaseSync(file);
-  db.exec('CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, model TEXT, output_tokens INTEGER)');
-  const add = db.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?)');
-  add.run('root', null, 'claude-opus-5-5', 1000);
-  add.run('child', 'root', 'claude-sonnet-5-5', 300);
-  add.run('grandchild', 'child', 'claude-sonnet-5-5', 200);
-  add.run('other', null, 'claude-opus-5-5', 99999);
+  db.exec('CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, model TEXT, ' +
+    'input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER)');
+  const add = db.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)');
+  add.run('root', null, 'claude-opus-5-5', 2000 * input, 1000, 50000 * input, 8000 * input);
+  add.run('child', 'root', 'claude-sonnet-5-5', 600 * input, 300, 9000 * input, 1000 * input);
+  add.run('grandchild', 'child', 'claude-sonnet-5-5', 400 * input, 200, 6000 * input, 500 * input);
+  add.run('other', null, 'claude-opus-5-5', 1, 99999, 1, 1);
   db.close();
   return { dir, file };
 }
@@ -43,9 +46,9 @@ test('Hermes: counts the session and every session below it, nothing else', { sk
   const r = run([], { HERMES_SESSION_ID: 'root', HERMES_HOME: dir });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /session\s+: root/);
-  assert.match(r.stdout, /claude-opus-5-5\s+1000 tok/);
-  assert.match(r.stdout, /claude-sonnet-5-5\s+500 tok/);
-  assert.match(r.stdout, /output tok : 1\D?500\n/);
+  assert.match(r.stdout, /claude-opus-5-5\s+.*out 1000\b/);
+  assert.match(r.stdout, /claude-sonnet-5-5\s+.*out 500\b/);
+  assert.match(r.stdout, /output tok : 1\D?500\b/);
   assert.match(r.stdout, /mode\s+: full/);
 });
 
@@ -53,7 +56,7 @@ test('Hermes: --hermes-db and --session override the environment', { skip }, () 
   const { file } = fixtureDb();
   const r = run(['--hermes-db', file, '--session', 'child']);
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /output tok : 500/);
+  assert.match(r.stdout, /output tok : 500\b/);
 });
 
 test('Hermes: an unknown session reports no tokens and exits 1', { skip }, () => {
@@ -67,4 +70,14 @@ test('Hermes: a missing state.db is named, not a stack trace', { skip }, () => {
   const r = run([], { HERMES_SESSION_ID: 'root', HERMES_HOME: path.join(os.tmpdir(), 'honey-no-such-home') });
   assert.equal(r.status, 1);
   assert.match(r.stderr, /no Hermes state\.db at /);
+});
+
+test('Hermes: input and cache tokens reach the estimate, not only output', { skip }, () => {
+  const energy = (input) => {
+    const { dir } = fixtureDb(input);
+    const r = run([], { HERMES_SESSION_ID: 'root', HERMES_HOME: dir });
+    assert.equal(r.status, 0, r.stderr);
+    return Number(/energy\s+: ([\d.]+) Wh/.exec(r.stdout)[1]);
+  };
+  assert.ok(energy(10) > energy(0), 'more input and cache tokens must raise the energy estimate');
 });

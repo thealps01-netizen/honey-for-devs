@@ -77,13 +77,21 @@ CHECK_GUARD = (
     "check everything that would be lost (every branch, stash and unpushed commit), then ask."
 )
 
+# Also Hermes-only, for the same 1,500-character reason. Adapted from Ponytail's rule (MIT,
+# DietrichGebert/ponytail). On Ponytail's six hidden-check coding tasks, runs with this section
+# left a test or self-check in 14 of 18; with this sentence, in 18 of 18, at 3 % more cost.
+TEST_RULE = (
+    "Code without its check is unfinished: new non-trivial logic (a branch, a loop, a parser, money or "
+    "security, a new script) leaves one small test or an assert-based self-check. Trivial changes need none."
+)
+
 
 def section_content(_session_info: Mapping[str, Any] | None = None) -> str:
     """The system-prompt section, rendered once per new session."""
     names = ", ".join(f"honey:{n}" for n in skill_names())
     return (
         "HONEY (I Shrunk the AI): always-on directive. Apply it as a writing style.\n\n"
-        f"{COMPACT.read_text(encoding='utf-8').strip()}\n\n{CHECK_GUARD}\n\n"
+        f"{COMPACT.read_text(encoding='utf-8').strip()}\n\n{CHECK_GUARD}\n\n{TEST_RULE}\n\n"
         f"Full skill and companions, loaded with skill_view (bare names do not resolve): {names}."
     )
 

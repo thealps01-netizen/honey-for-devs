@@ -54,6 +54,7 @@ assert all(ctx.skills.values()), "every skill needs a description for the skill 
 content, max_chars = ctx.sections["honey.core"]
 text = content({})
 assert (PLUGIN / "COMPACT.md").read_text(encoding="utf-8").strip() in text
+assert mod.CHECK_GUARD in text and mod.TEST_RULE in text
 assert len(text) <= max_chars, len(text)
 assert all(f"honey:{n}" in text for n in on_disk)
 

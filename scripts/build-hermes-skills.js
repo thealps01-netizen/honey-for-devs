@@ -35,8 +35,24 @@ const HERMES_DESCRIPTIONS = {
 // the package instead of shipping instructions that fail.
 const HERMES_EXCLUDED = {
   'honey-gain': 'recomputes bench/results/, which only a repo checkout has',
+  'honey-px': 'assumes the agent reads a PNG page with its file-read tool; Hermes reads images ' +
+    'through a separate vision tool, and on Hermes the rendered text was misread',
 };
 const NAMES = ALL_NAMES.filter((name) => !(name in HERMES_EXCLUDED));
+
+// A kept skill may point at an excluded one ("Guards: `honey-px`."). Such a pointer is
+// dropped from the Hermes copy; any other mention of an excluded skill fails the build,
+// so the package never sends the agent to a skill it does not ship.
+function dropExcludedPointers(name, body) {
+  let out = body;
+  for (const ex of Object.keys(HERMES_EXCLUDED)) {
+    out = out.split(` Guards: \`${ex}\`.`).join('');
+    if (new RegExp(`\\b${ex}\\b`).test(out)) {
+      throw new Error(`${name} mentions ${ex}, which the Hermes package excludes: ${HERMES_EXCLUDED[ex]}`);
+    }
+  }
+  return out;
+}
 
 function render(name) {
   const desc = HERMES_DESCRIPTIONS[name];
@@ -47,7 +63,7 @@ function render(name) {
   const frontmatter =
     `---\nname: ${name}\ndescription: "${desc}"\nversion: ${VERSION}\n` +
     `author: GreenPT\nlicense: MIT\nmetadata:\n  hermes:\n    tags: [token-efficiency, coding]\n---\n`;
-  return frontmatter + sourceBody(name);
+  return frontmatter + dropExcludedPointers(name, sourceBody(name));
 }
 
 function outPath(name) {
@@ -80,15 +96,14 @@ const PLUGIN_COPIES = [
   // honey-hive: the crew briefs, passed as the context of a Hermes subagent
   ['agents/hive-scout.md', 'agents/hive-scout.md'],
   ['agents/hive-reviewer.md', 'agents/hive-reviewer.md'],
-  // honey-eco: the session report, the EcoLogits port it reuses, and the mode reader
+  // honey-eco: the session report, the estimator it reuses with its factor table, and the mode reader
   ['scripts/eco-session.js', 'scripts/eco-session.js'],
   ['hooks/eco.js', 'hooks/eco.js'],
   ['hooks/eco-config.json', 'hooks/eco-config.json'],
-  ['hooks/eco-models.json', 'hooks/eco-models.json'],
   ['hooks/honey-state.js', 'hooks/honey-state.js'],
 ];
 
-module.exports = { HERMES_DESCRIPTIONS, HERMES_EXCLUDED, NAMES, render, outPath, pluginManifest, PLUGIN_COPIES };
+module.exports = { HERMES_DESCRIPTIONS, HERMES_EXCLUDED, NAMES, render, outPath, pluginManifest, PLUGIN_COPIES, dropExcludedPointers };
 
 if (require.main === module) {
   const write = (rel, text) => {

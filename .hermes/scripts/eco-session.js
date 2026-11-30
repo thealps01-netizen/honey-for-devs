@@ -1,9 +1,7 @@
 #!/usr/bin/env node
-// Zero-dependency session CO2 report — the same numbers the statusline badge
-// shows, on demand and not tied to stdin. Reuses the committed EcoLogits port
-// (hooks/eco.js) so the figure matches the badge exactly. For the authoritative
-// breakdown (embodied + ADPe + primary energy) run scripts/eco_report.py, which
-// calls the real ecologits package.
+// Zero-dependency session CO2e + water report — the same numbers the statusline
+// badge shows, on demand and not tied to stdin, with the full basis. Reuses the
+// token-based estimator (hooks/eco.js) so the figure matches the badge exactly.
 //
 //   node scripts/eco-session.js [--transcript PATH] [--mode lite|full|ultra]
 //   node scripts/eco-session.js --hermes-db PATH [--session ID]     (Hermes)
@@ -59,8 +57,8 @@ function nodeHasReadOnlySqlite(version) {
   return major > 23 || (major === 23 && minor >= 4) || (major === 22 && minor >= 13);
 }
 
-// Output tokens per model for one Hermes session and every session below it
-// (subagents, continuations), read-only from state.db.
+// Token counts per model for one Hermes session and every session below it
+// (subagents, continuations), read-only from state.db, in the shape eco.estimate takes.
 function hermesPerModel(dbPath, sessionId) {
   if (!nodeHasReadOnlySqlite(process.versions.node)) {
     console.error(`reading Hermes' state.db needs Node 22.13+ or 23.4+ (built-in node:sqlite); this is Node ${process.versions.node}`);
@@ -72,11 +70,17 @@ function hermesPerModel(dbPath, sessionId) {
     const rows = db.prepare(
       `WITH RECURSIVE tree(id) AS (SELECT id FROM sessions WHERE id = ?
          UNION SELECT s.id FROM sessions s JOIN tree t ON s.parent_session_id = t.id)
-       SELECT model, SUM(COALESCE(output_tokens, 0)) AS out FROM sessions
-       WHERE id IN (SELECT id FROM tree) GROUP BY model`
+       SELECT model, SUM(COALESCE(input_tokens, 0)) AS input, SUM(COALESCE(output_tokens, 0)) AS output,
+              SUM(COALESCE(cache_read_tokens, 0)) AS cache_read, SUM(COALESCE(cache_write_tokens, 0)) AS cache_write
+       FROM sessions WHERE id IN (SELECT id FROM tree) GROUP BY model`
     ).all(sessionId);
     const perModel = {};
-    for (const r of rows) perModel[r.model || "unknown"] = Number(r.out);
+    for (const r of rows) {
+      perModel[r.model || "unknown"] = {
+        input: Number(r.input), output: Number(r.output),
+        cache_read: Number(r.cache_read), cache_write: Number(r.cache_write),
+      };
+    }
     return perModel;
   } finally {
     db.close();
@@ -103,38 +107,52 @@ if (hermesDb) {
     let o; try { o = JSON.parse(line); } catch { continue; }
     const m = o.message;
     if (!m || m.role !== "assistant" || !m.usage) continue;
-    perModel[m.model] = (perModel[m.model] || 0) + (m.usage.output_tokens || 0);
+    const t = (perModel[m.model] = perModel[m.model] || { input: 0, output: 0, cache_read: 0, cache_write: 0 });
+    const u = m.usage;
+    t.input += u.input_tokens || 0;
+    t.output += u.output_tokens || 0;
+    t.cache_read += u.cache_read_input_tokens || 0;
+    t.cache_write += u.cache_creation_input_tokens || 0;
   }
   source = `transcript : ${tx}`;
   mode = arg("--mode") || activeMode();
 }
 
 const cfg = eco.loadConfig();
-let gco2 = 0, ceiling = 0, tokens = 0, concurrency = 1, topModel = null, topTokens = 0;
+const sum = { gco2: 0, gco2High: 0, waterMl: 0, waterMlExclHydro: 0, energyKwh: 0, effTokens: 0 };
+let tokens = 0, topModel = null, topTokens = 0;
 console.log(source);
 console.log(`mode       : ${mode}`);
-for (const [model, out] of Object.entries(perModel)) {
-  if (!out) continue;
-  const e = eco.estimate(model, out, cfg);
-  gco2 += e.gco2; ceiling += e.gco2Ceiling; tokens += out; concurrency = e.concurrency;
-  if (out > topTokens) { topTokens = out; topModel = model; }
-  console.log(`  ${model.padEnd(28)} ${String(out).padStart(8)} tok  -> ${e.gco2.toFixed(2)} g`);
+for (const [model, t] of Object.entries(perModel)) {
+  if (!t.output) continue;
+  const e = eco.estimate(model, t, cfg);
+  for (const k of Object.keys(sum)) sum[k] += e[k];
+  tokens += t.output;
+  if (t.output > topTokens) { topTokens = t.output; topModel = model; }
+  console.log(`  ${model.padEnd(28)} class ${e.class} (${cfg.classes[e.class].label})  ` +
+    `in ${t.input} · out ${t.output} · cache-r ${t.cache_read} · cache-w ${t.cache_write}  -> ${e.gco2.toFixed(2)} g`);
 }
 if (!tokens) { console.error("no output tokens found"); process.exit(1); }
 
-console.log(`output tok : ${tokens.toLocaleString()}`);
-console.log(`CO2eq      : ${gco2.toFixed(2)} g  (served, usage + embodied, JS port)`);
+console.log(`output tok : ${tokens.toLocaleString()}  (effective tokens: ${Math.round(sum.effTokens).toLocaleString()})`);
+console.log(`energy     : ${(sum.energyKwh * 1000).toFixed(1)} Wh  (facility)`);
+console.log(`CO2e       : ${sum.gco2.toFixed(2)} g  (high case ${sum.gco2High.toFixed(2)} g)`);
+console.log(`water      : ${sum.waterMl.toFixed(0)} mL  (${sum.waterMlExclHydro.toFixed(0)} mL excl. hydro evaporation)`);
 
 // The CO2-per-token figure above is computed from this session. The savings figure is
 // NOT — it is a modelled counterfactual from a committed bench stamp, so it is labelled
 // as one, and omitted entirely when no stamp covers this session's model.
 const sv = eco.savingsInfo(cfg, mode, topModel);
 if (sv) {
-  console.log(`saved      : ~${(gco2 * sv.k).toFixed(2)} g CO2eq  (assumes ${Math.round(sv.R * 100)}% fewer output tokens than a no-Honey run)`);
+  let saved = 0;
+  for (const [model, t] of Object.entries(perModel)) saved += eco.estimate(model, t.output * sv.k, cfg).gco2;
+  console.log(`saved      : ~${saved.toFixed(2)} g CO2e  (assumes ${Math.round(sv.R * 100)}% fewer output tokens than a no-Honey run; input is not cut)`);
   console.log(`  basis    : ${sv.label}`);
 } else {
   console.log(`saved      : —  (no committed bench stamp covers ${topModel || "this model"}; run bench/ on it rather than extrapolating)`);
 }
 
-console.log(`ceiling    : ${ceiling.toFixed(2)} g  (EcoLogits single-stream, /${concurrency} batching -> served)`);
-console.log(`\nParams are speculative; served = single-stream ceiling / ${concurrency} (continuous batching). Treat as a range, not a meter reading.`);
+console.log(`\nMethod: Llopis-Garcia (2026), Sustain. Prod. Consum. 70:320-347, doi:10.1016/j.spc.2026.11.003.`);
+console.log(`Factors: SAEF v3.2.0 (CC BY 4.0), global-average grid and water. Closed models get their size`);
+console.log(`class's mean of measured open-weight models; the paper calls the energy term best-case, with`);
+console.log(`a 2.0-2.8x serving-regime range. Treat as an estimate, not a meter reading.`);

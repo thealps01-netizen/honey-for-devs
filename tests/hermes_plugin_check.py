@@ -137,6 +137,64 @@ assert honey("bogus").startswith("Usage")
 honey("full")
 assert hook() is None
 
+# /honey stats: what Honey kept out of a session's model calls, counted only from what Hermes
+# reports (docs/superpowers/specs/2026-12-01-honey-stats-design.md).
+api, compacted = ctx.hooks["post_api_request"], ctx.hooks["post_compaction"]
+declared = re.findall(r"(?m)^  - (\w+)$", (PLUGIN / "plugin.yaml").read_text(encoding="utf-8"))
+assert sorted(declared) == sorted(ctx.hooks), (declared, sorted(ctx.hooks))
+own = mod.own_tokens_per_call()
+assert own >= len(text) // 4, own
+assert "no model calls" in honey("stats", session_id="s-none").lower()
+assert "session" in honey("stats").lower(), "without a session id the reply says so"
+# Hermes binds the running tool call's session in a context variable; the terminal hook's own
+# task_id is a sandbox key such as "default", so it must not be what files a cut.
+import contextvars
+approval = types.ModuleType("tools.approval_context")
+approval._approval_session_id = contextvars.ContextVar("approval_session_id", default="")
+sys.modules["tools.approval_context"] = approval
+tool_session = approval._approval_session_id.set
+hook(session_id="s1", task_id="uuid-turn-1", is_first_turn=True)
+api(session_id="s1", task_id="uuid-turn-1", usage={"prompt_tokens": 10000})
+assert mod._stats["s1"]["calls"] == 1 and mod._stats["s1"]["input"] == 10000
+assert mod._stats["s1"]["own"] == own and mod._stats["s1"]["from_start"]
+if shutil.which("node"):
+    limits = types.ModuleType("tools.tool_output_limits")
+    limits.get_max_bytes = lambda: 10**9
+    sys.modules["tools.tool_output_limits"] = limits
+    sandbox_key = {**call, "task_id": "default"}
+    tool_session("s1")
+    view = gc(output=storm, **sandbox_key)
+    cut = (len(storm) - len(view)) // 4
+    assert cut > 0 and mod._stats["s1"]["cuts"] == 1, "a cut is filed under the running tool call's session"
+    assert mod._stats["s1"]["kept"] == 0, "the call that ran the tool did not carry the output yet"
+    api(session_id="s1", task_id="uuid-turn-2", usage={"prompt_tokens": 12000})
+    api(session_id="s1", task_id="uuid-turn-2", usage={"prompt_tokens": 13000})
+    assert mod._stats["s1"]["kept"] == 2 * cut, (mod._stats["s1"], cut)
+    # Hermes cuts long output to its own limit after this hook: only the part it would have kept counts.
+    limits.get_max_bytes = lambda: 1000
+    view2 = gc(output=storm, **sandbox_key)
+    assert mod._stats["s1"]["live"] == cut + (1000 - min(len(view2), 1000)) // 4
+    limits.get_max_bytes = lambda: 10**9
+    # Compaction: Hermes continues under a new session id; totals move with it, nothing more is carried.
+    compacted(session_id="s2", old_session_id="s1")
+    kept = mod._stats["s2"]["kept"]
+    api(session_id="s2", task_id="uuid-turn-3", usage={"prompt_tokens": 5000})
+    assert mod._stats["s2"]["kept"] == kept and "s1" not in mod._stats
+    report = honey("stats", session_id="s2")
+    assert "Terminal output cut: 2 outputs" in report and "4 model calls" in report, report
+    assert "not counted" in report, report
+    # A cut from a session with no record, or with no session bound, is dropped, never guessed.
+    for unknown in ("s-unknown", ""):
+        tool_session(unknown)
+        gc(output=storm, **sandbox_key)
+    assert sum(s["cuts"] for s in mod._stats.values()) == 2 and "s-unknown" not in mod._stats
+    tool_session("")
+# The record is capped: the oldest sessions are dropped first.
+for i in range(mod.STATS_MAX_SESSIONS + 5):
+    api(session_id=f"cap-{i}", task_id=f"cap-{i}", usage={"prompt_tokens": 1})
+assert len(mod._stats) == mod.STATS_MAX_SESSIONS and "cap-0" not in mod._stats
+assert api(session_id="s3", task_id="t3", usage=None) is None, "a call without usage is counted, not fatal"
+
 old = OldCtx()
 load().register(old)
 assert text in old.hooks["pre_llm_call"](is_first_turn=True)["context"]

@@ -16,6 +16,9 @@ Install: hermes plugins install Green-PT/honey-for-devs/.hermes
   would have seen. It needs `node`
   on PATH and is skipped without it; /honey off disables it. Any failure leaves the output
   unchanged.
+- /honey stats reports what Honey kept out of the current session's model calls: the
+  terminal output it cut, carried over every later call until a compaction, against the
+  tokens its own rules add. Counted from the token numbers Hermes reports, in memory only.
 
 No network. One short-lived `node` process per large terminal output; the only files
 written are those stashes. Uninstall: hermes plugins remove honey.
@@ -28,6 +31,7 @@ import logging
 import re
 import shutil
 import subprocess
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -41,6 +45,8 @@ SECTION_MAX_CHARS = 4000
 GC_CLI = ROOT / "hooks" / "logcompress-cli.js"
 GC_MIN_CHARS = 2000  # below this a process start costs more than a rewrite could save
 GC_TIMEOUT_S = 5
+STATS_MAX_SESSIONS = 200
+CHARS_PER_TOKEN = 4  # rough: every figure from it is shown with "≈"
 
 _log = logging.getLogger(__name__)
 _gc_failure_logged = False
@@ -100,6 +106,125 @@ def pin_line() -> str:
     return _PINS.get(_mode or DEFAULT_MODE, "")
 
 
+# /honey stats (docs/superpowers/specs/2026-12-01-honey-stats-design.md). One record per
+# session id: model calls and input tokens as Hermes reports them; the terminal output this
+# plugin cut; "live" = tokens of those cuts still in the conversation; "kept" = live summed
+# over every later call; "own" = tokens this plugin's own text added to those calls. Every
+# assumption leans toward a smaller saving.
+_stats: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
+_section_tokens: int | None = None
+
+
+def _session(session_id: str) -> dict[str, Any]:
+    s = _stats.get(session_id)
+    if s is not None:
+        _stats.move_to_end(session_id)
+        return s
+    s = _stats[session_id] = dict(calls=0, input=0, cuts=0, cut_from=0, cut_to=0, live=0, kept=0,
+                                  own=0, from_start=False, capped=True)
+    while len(_stats) > STATS_MAX_SESSIONS:
+        _stats.popitem(last=False)
+    return s
+
+
+def _tool_session_id() -> str:
+    """The session whose tool call is running. Hermes binds it for every tool call; the
+    terminal hook's task_id is a sandbox key ("default", "session:<key>"), not the session."""
+    try:
+        from tools.approval_context import _approval_session_id
+        return _approval_session_id.get() or ""
+    except Exception:
+        return ""
+
+
+def own_tokens_per_call() -> int:
+    """Tokens this plugin adds to one model call: the section, plus a pinned level's line."""
+    global _section_tokens
+    if _section_tokens is None:
+        _section_tokens = len(section_content()) // CHARS_PER_TOKEN
+    return _section_tokens + len(pin_line()) // CHARS_PER_TOKEN
+
+
+def _record_cut(session_id: str, before: int, after: int) -> None:
+    """File one GC rewrite under its session. A cut whose session is unknown is not counted."""
+    s = _stats.get(session_id) if session_id else None
+    if s is None:
+        return
+    try:  # Hermes cuts long output to this limit after the hook: count only what it would keep
+        from tools.tool_output_limits import get_max_bytes
+        cap = int(get_max_bytes())
+        before, after = min(before, cap), min(after, cap)
+    except Exception:
+        s["capped"] = False
+    s["cuts"] += 1
+    s["cut_from"] += before
+    s["cut_to"] += after
+    s["live"] += max(0, before - after) // CHARS_PER_TOKEN
+
+
+def count_api_request(session_id: str = "", usage: Any = None, **_: Any) -> None:
+    """post_api_request hook: one model call finished. Observer; never raises."""
+    try:
+        if not session_id:
+            return None
+        s = _session(session_id)
+        s["calls"] += 1
+        if isinstance(usage, Mapping):
+            s["input"] += int(usage.get("prompt_tokens") or 0)
+        s["kept"] += s["live"]
+        s["own"] += own_tokens_per_call()
+    except Exception as exc:
+        _log.debug("honey: stats skipped a model call (%s)", exc)
+    return None
+
+
+def count_compaction(session_id: str = "", old_session_id: str = "", **_: Any) -> None:
+    """post_compaction hook: the long output is summarised away, so nothing more is carried.
+    Hermes may continue under a new session id; the totals move with it."""
+    try:
+        old = _stats.pop(old_session_id, None) if old_session_id else None
+        if old is not None and session_id:
+            new = _stats.get(session_id)
+            if new is not None:
+                for key in ("calls", "input", "cuts", "cut_from", "cut_to", "kept", "own"):
+                    old[key] += new[key]
+                old["capped"] = old["capped"] and new["capped"]
+            _stats[session_id] = old
+            _stats.move_to_end(session_id)
+        s = _stats.get(session_id)
+        if s is not None:
+            s["live"] = 0
+    except Exception as exc:
+        _log.debug("honey: stats skipped a compaction (%s)", exc)
+    return None
+
+
+def stats_report(session_id: str) -> str:
+    if not session_id:
+        return "Honey stats count per session: run /honey stats inside a chat session."
+    s = _stats.get(session_id)
+    if not s or not s["calls"]:
+        return "Honey: no model calls recorded for this session yet. Counting starts when Honey loads."
+    since = "" if s["from_start"] else ", counted since Honey loaded"
+    lines = [f"Honey, this session ({s['calls']} model calls{since}):"]
+    if s["cuts"]:
+        noun = "output" if s["cuts"] == 1 else "outputs"
+        out = (s["cut_from"] - s["cut_to"]) // CHARS_PER_TOKEN
+        lines.append(f"  Terminal output cut: {s['cuts']} {noun}, {s['cut_from']:,} → {s['cut_to']:,} chars "
+                     f"(≈{out:,} tokens out)")
+    else:
+        lines.append("  Terminal output cut: none yet")
+    share = f" ({100 * s['kept'] / s['input']:.0f} % of this session's input)" if s["input"] else ""
+    lines.append(f"  Kept out of later calls: ≈{s['kept']:,} input tokens{share}")
+    lines.append(f"  Honey's own rules: ≈{s['own']:,} input tokens")
+    net = s["kept"] - s["own"]
+    lines.append(f"  Net: ≈{abs(net):,} input tokens {'fewer' if net >= 0 else 'more'}. "
+                 "Shorter replies are not counted: the longer reply was never written.")
+    if not s["capped"]:
+        lines.append("  Upper bound: Hermes' output limit could not be read, so cuts count at full length.")
+    return "\n".join(lines)
+
+
 def gc_terminal_output(output: str = "", command: str = "", env_type: str = "", **_: Any) -> str | None:
     """transform_terminal_output hook: the rewritten output, or None to leave it alone.
     What is rewritten is decided by hooks/logcompress-entry.js, the same code the Claude
@@ -143,13 +268,18 @@ def gc_terminal_output(output: str = "", command: str = "", env_type: str = "", 
             _gc_failure_logged = True
             _log.warning("honey: terminal-output GC skipped, output left unchanged (%s)", exc)
         return None
-    return view if view and len(view) < len(output) else None
+    if not view or len(view) >= len(output):
+        return None
+    _record_cut(_tool_session_id(), len(output), len(view))
+    return view
 
 
-def handle_command(raw_args: str) -> str:
+def handle_command(raw_args: str, session_id: str = "") -> str:
     global _mode
     arg = (raw_args or "").strip().lower()
-    usage = f"Usage: /honey [{'|'.join(LEVELS)}|off]"
+    usage = f"Usage: /honey [{'|'.join(LEVELS)}|off|stats]"
+    if arg == "stats":
+        return stats_report(session_id)
     if not arg:
         return f"Honey mode: {_mode or DEFAULT_MODE}. {usage}"
     if arg not in (*LEVELS, "off"):
@@ -171,7 +301,11 @@ def register(ctx: Any) -> None:
             SECTION_ID, section_content, position="after_memory", max_chars=SECTION_MAX_CHARS
         )
 
-    def pre_llm_call(is_first_turn: bool = False, **_: Any) -> dict[str, str] | None:
+    def pre_llm_call(is_first_turn: bool = False, session_id: str = "", **_: Any) -> dict[str, str] | None:
+        if session_id:
+            s = _session(session_id)
+            if is_first_turn and not s["calls"]:
+                s["from_start"] = True
         # Hermes before cache-safe sections: carry the directive on each session's first turn.
         first = is_first_turn and not has_sections and _mode != "off"
         parts = [section_content()] if first else []
@@ -181,11 +315,13 @@ def register(ctx: Any) -> None:
 
     ctx.register_hook("pre_llm_call", pre_llm_call)
     ctx.register_hook("transform_terminal_output", gc_terminal_output)
+    ctx.register_hook("post_api_request", count_api_request)
+    ctx.register_hook("post_compaction", count_compaction)
     ctx.register_command(
         "honey",
         handle_command,
-        description="Set the Honey level: lite, full, ultra or off.",
-        args_hint="[lite|full|ultra|off]",
+        description="Set the Honey level (lite, full, ultra, off) or show what it saved (stats).",
+        args_hint="[lite|full|ultra|off|stats]",
     )
     for name in skill_names():
         path = SKILLS / name / "SKILL.md"

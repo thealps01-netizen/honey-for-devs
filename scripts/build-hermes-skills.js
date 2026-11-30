@@ -95,9 +95,10 @@ function outPath(name) {
 function pluginManifest() {
   return (
     `name: honey\nversion: ${VERSION}\n` +
-    'description: "Honey always-on: compact directive in every session prompt, /honey levels, the Honey skills."\n' +
+    'description: "Honey always-on: compact directive in every session prompt, /honey levels and stats, the Honey skills."\n' +
     'author: GreenPT\nlicense: MIT\nhomepage: https://github.com/Green-PT/honey-for-devs\n' +
-    'kind: standalone\nprovides_hooks:\n  - pre_llm_call\n  - transform_terminal_output\n'
+    'kind: standalone\nprovides_hooks:\n  - pre_llm_call\n  - transform_terminal_output\n' +
+    '  - post_api_request\n  - post_compaction\n'
   );
 }
 

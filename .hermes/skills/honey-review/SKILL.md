@@ -18,6 +18,8 @@ Read the diff (`git diff` or the named range). Report only what to **cut** and w
 - **Over-engineering** (Lever 1) — code that needn't exist: speculative params, "might need it later" branches, single-caller abstractions, hand-rolled `itertools`/`pathlib`/`datetime`, a new dependency for four lines, a reimplemented existing util.
 - **Over-verbosity** (Lever 2) — dead code, commented-out blocks, comments narrating what the code already says, redundant scaffolding.
 
+**"Unused" means unused in the whole repository, not in the diff.** Before a finding says a name has no caller or no reader, search the repository for it (`git grep -n <name>`); that also catches keyword arguments, `**options` dicts, config files and strings. A hit outside the diff means it is live: don't flag it.
+
 ## Never flag (the carve-out is load-bearing)
 
 Input validation, error handling, auth, secrets handling, accessibility basics, and visual/UX polish on user-facing deliverables are **not** bloat. A test or assert proving non-trivial logic is **not** bloat. Don't suggest cutting them.
@@ -37,6 +39,6 @@ Example:
 
 ```
 1. src/util.py:12 — cut hand-rolled flatten; stdlib itertools.chain.from_iterable does it (−9 lines)
-2. src/api.js:40 — cut unused `opts` param; no caller passes it (−3 lines)
+2. src/api.js:40 — cut unused `opts` param; `git grep -n opts` finds no caller outside this diff (−3 lines)
 Total: −12 lines across 2 findings.
 ```

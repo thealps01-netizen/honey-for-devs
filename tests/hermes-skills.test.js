@@ -7,7 +7,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
-const { NAMES, render, outPath, HERMES_DESCRIPTIONS, HERMES_EXCLUDED, dropExcluded } = require('../scripts/build-hermes-skills');
+const path = require('path');
+const { NAMES, render, outPath, HERMES_DESCRIPTIONS, HERMES_EXCLUDED, dropExcluded, rewriteForHermes } = require('../scripts/build-hermes-skills');
 const { sourceBody } = require('../scripts/build-openclaw-skills');
 
 for (const name of Object.keys(HERMES_EXCLUDED)) {
@@ -25,7 +26,7 @@ for (const name of NAMES) {
 
   test(`${name}: body is the canonical skills/${name} body, minus pointers to excluded skills`, () => {
     const onDisk = fs.readFileSync(outPath(name), 'utf8').replace(/\r\n/g, '\n');
-    assert.ok(onDisk.endsWith(dropExcluded(name, sourceBody(name))), 'body drifted from skills/' + name);
+    assert.ok(onDisk.endsWith(rewriteForHermes(name, dropExcluded(name, sourceBody(name)))), 'body drifted from skills/' + name);
   });
 
   test(`${name}: never mentions a skill the Hermes package leaves out, or its terms`, () => {
@@ -54,4 +55,15 @@ test("the bullet teaching an excluded skill's workflow is dropped with its conti
 test('any other mention of an excluded skill or its terms fails the build', () => {
   assert.throws(() => dropExcluded('t', 'Run honey-gain first.'), /mentions honey-gain/);
   assert.throws(() => dropExcluded('t', 'Run npx pxpipe-proxy export.'), /mentions pxpipe/);
+});
+
+test('the Hermes honey skill names only commands that run there', () => {
+  const body = fs.readFileSync(outPath('honey'), 'utf8');
+  assert.ok(!/\beson (stash|retrieve|crush)\b/.test(body), 'an eson CLI command is not on PATH under Hermes');
+  assert.match(body, /node <plugin root>\/bin\/eso\.js stash/);
+  assert.ok(fs.existsSync(path.join(__dirname, '..', '.hermes', 'bin', 'eso.js')), 'the command the skill names ships');
+});
+
+test('a rewrite whose source text drifted fails the build', () => {
+  assert.throws(() => rewriteForHermes('honey', 'no such text'), /expected .* once, found 0/);
 });

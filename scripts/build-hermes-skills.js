@@ -42,6 +42,10 @@ const HERMES_EXCLUDED = {
     bullet: '- **ultra only — image-rendered reads (PX).**',
     terms: ['pxpipe'],
   },
+  'honey-superpowers': {
+    reason: 'closes a gap Hermes does not have: Hermes adds the Honey section to subagent sessions ' +
+      'too, so pasting the directive into each dispatch would send it twice',
+  },
 };
 const NAMES = ALL_NAMES.filter((name) => !(name in HERMES_EXCLUDED));
 
@@ -72,6 +76,30 @@ function dropExcluded(name, body) {
   return out;
 }
 
+// Commands a kept skill tells the agent to run that do not exist under Hermes, with what runs
+// there instead. `eson` is the npm CLI; a Hermes install has the same code at <plugin root>/bin/eso.js.
+// Each `from` must occur exactly once in that skill's body, so a reworded source fails the build
+// instead of shipping the unrunnable command.
+const HERMES_REWRITES = {
+  honey: [
+    ['`cmd | eson stash`', '`cmd | node <plugin root>/bin/eso.js stash`'],
+    ['`eson retrieve <hash>`', '`node <plugin root>/bin/eso.js retrieve <hash>`'],
+    ['`eson crush`.)', '`node <plugin root>/bin/eso.js crush`.)'],
+    ['Reference the handle instead of pasting the blob again.',
+      'Reference the handle instead of pasting the blob again. The plugin root is two directories above this file.'],
+  ],
+};
+
+function rewriteForHermes(name, body) {
+  let out = body;
+  for (const [from, to] of HERMES_REWRITES[name] || []) {
+    const count = out.split(from).length - 1;
+    if (count !== 1) throw new Error(`${name}: expected "${from}" once, found ${count}; update HERMES_REWRITES`);
+    out = out.replace(from, to);
+  }
+  return out;
+}
+
 function render(name) {
   const desc = HERMES_DESCRIPTIONS[name];
   if (!desc) throw new Error(`no Hermes description for ${name}`);
@@ -81,7 +109,7 @@ function render(name) {
   const frontmatter =
     `---\nname: ${name}\ndescription: "${desc}"\nversion: ${VERSION}\n` +
     `author: GreenPT\nlicense: MIT\nmetadata:\n  hermes:\n    tags: [token-efficiency, coding]\n---\n`;
-  return frontmatter + dropExcluded(name, sourceBody(name));
+  return frontmatter + rewriteForHermes(name, dropExcluded(name, sourceBody(name)));
 }
 
 function outPath(name) {
@@ -122,7 +150,7 @@ const PLUGIN_COPIES = [
   ['hooks/honey-state.js', 'hooks/honey-state.js'],
 ];
 
-module.exports = { HERMES_DESCRIPTIONS, HERMES_EXCLUDED, NAMES, render, outPath, pluginManifest, PLUGIN_COPIES, dropExcluded };
+module.exports = { HERMES_DESCRIPTIONS, HERMES_EXCLUDED, NAMES, render, outPath, pluginManifest, PLUGIN_COPIES, dropExcluded, rewriteForHermes, HERMES_REWRITES };
 
 if (require.main === module) {
   const write = (rel, text) => {

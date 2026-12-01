@@ -181,9 +181,9 @@ for less, don't crush what you fetched.
   you need — the outline answers most where/what questions without paying for the file.
 - **Don't re-read or re-paste what's already in context** — reference it. The harness already
   tracks file state; re-Reading an unchanged file just re-pays for it.
-- **Offload bulk you must keep but mostly skim.** `cmd | eson stash` → a `<<honey:HASH>>` handle;
-  `eson retrieve <hash>` restores it verbatim when a detail is needed. (Lossy-skim variant for
-  huge uniform arrays: `eson crush`.) Reference the handle instead of pasting the blob again.
+- **Offload bulk you must keep but mostly skim.** `cmd | node <plugin root>/bin/eso.js stash` → a `<<honey:HASH>>` handle;
+  `node <plugin root>/bin/eso.js retrieve <hash>` restores it verbatim when a detail is needed. (Lossy-skim variant for
+  huge uniform arrays: `node <plugin root>/bin/eso.js crush`.) Reference the handle instead of pasting the blob again. The plugin root is two directories above this file.
 - **Subagents: aggregate before returning** — N matching rows + the count, not all rows. Their
   return is itself a Lever-3 handoff: columnar/minified.
 

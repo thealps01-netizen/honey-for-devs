@@ -194,6 +194,20 @@ for i in range(mod.STATS_MAX_SESSIONS + 5):
     api(session_id=f"cap-{i}", task_id=f"cap-{i}", usage={"prompt_tokens": 1})
 assert len(mod._stats) == mod.STATS_MAX_SESSIONS and "cap-0" not in mod._stats
 assert api(session_id="s3", task_id="t3", usage=None) is None, "a call without usage is counted, not fatal"
+assert re.search(r"since \d\d:\d\d", honey("stats", session_id="s-none")), "the empty reply says when counting began"
+
+# Hermes builds a new module object on every forced plugin rediscovery (install --enable,
+# plugins enable, reload-plugins), in the same process. The new module keeps this process's
+# counters and pinned level; only a process restart starts them again.
+honey("ultra")
+again, again_ctx = load(), Ctx()
+again.register(again_ctx)
+assert again is not mod
+assert again._stats.get("s3", {}).get("calls") == 1, "a plugin reload keeps the session counters"
+assert "1 model calls" in again_ctx.commands["honey"]("stats", session_id="s3")
+assert "ultra" in again_ctx.hooks["pre_llm_call"]()["context"], "a plugin reload keeps the pinned level"
+again_ctx.commands["honey"]("full")
+assert again_ctx.hooks["pre_llm_call"]() is None and hook() is None, "both module copies share one level"
 
 old = OldCtx()
 load().register(old)

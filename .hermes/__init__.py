@@ -7,7 +7,8 @@ Install: hermes plugins install Green-PT/honey-for-devs/.hermes
 - Registers every skill under skills/ as honey:<name> for skill_view.
 - /honey [lite|full|ultra|off] pins a level. The section is frozen per session (prompt
   cache), so a pinned level adds one short line to each turn instead. The level lives in
-  this process: it applies to every session the process serves and resets on restart.
+  this process: it applies to every session the process serves, survives a plugin reload
+  and resets on restart.
 - Entry-time GC for terminal output (honey-ccr): foreground output of the local terminal
   backend, 2,000 characters or more, is piped through hooks/logcompress-cli.js, which
   rewrites it only when the result is shorter and stashes the original in the temp folder
@@ -18,7 +19,8 @@ Install: hermes plugins install Green-PT/honey-for-devs/.hermes
   unchanged.
 - /honey stats reports what Honey kept out of the current session's model calls: the
   terminal output it cut, carried over every later call until a compaction, against the
-  tokens its own rules add. Counted from the token numbers Hermes reports, in memory only.
+  tokens its own rules add. Counted from the token numbers Hermes reports, in memory only:
+  kept across plugin reloads, started again when the Hermes process restarts.
 
 No network. One short-lived `node` process per large terminal output; the only files
 written are those stashes. Uninstall: hermes plugins remove honey.
@@ -31,6 +33,9 @@ import logging
 import re
 import shutil
 import subprocess
+import sys
+import time
+import types
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Mapping
@@ -51,7 +56,26 @@ CHARS_PER_TOKEN = 4  # rough: every figure from it is shown with "≈"
 _log = logging.getLogger(__name__)
 _gc_failure_logged = False
 
-_mode: str | None = None
+
+_STATE_KEY = "_honey_hermes_plugin_state"
+
+
+def _process_state() -> types.SimpleNamespace:
+    """What /honey sets and counts, shared by every copy of this module in the process.
+    Hermes builds a new module object whenever it rediscovers plugins (install --enable,
+    plugins enable, reload-plugins), so module globals would silently reset the pinned level
+    and the session counters mid-session; a process restart is the only reset."""
+    holder = sys.modules.get(_STATE_KEY)
+    state = getattr(holder, "state", None)
+    if not isinstance(state, types.SimpleNamespace) or not isinstance(getattr(state, "stats", None), OrderedDict):
+        state = types.SimpleNamespace(mode=None, stats=OrderedDict(), started=time.time())
+        holder = types.ModuleType(_STATE_KEY)
+        holder.state = state
+        sys.modules[_STATE_KEY] = holder
+    return state
+
+
+_state = _process_state()
 
 _PINS = {
     "lite": "HONEY MODE PINNED: lite. Keep the explanation that is the deliverable; drop filler, hedging and narration.",
@@ -103,7 +127,7 @@ def section_content(_session_info: Mapping[str, Any] | None = None) -> str:
 
 
 def pin_line() -> str:
-    return _PINS.get(_mode or DEFAULT_MODE, "")
+    return _PINS.get(_state.mode or DEFAULT_MODE, "")
 
 
 # /honey stats (docs/superpowers/specs/2026-12-01-honey-stats-design.md). One record per
@@ -111,7 +135,7 @@ def pin_line() -> str:
 # plugin cut; "live" = tokens of those cuts still in the conversation; "kept" = live summed
 # over every later call; "own" = tokens this plugin's own text added to those calls. Every
 # assumption leans toward a smaller saving.
-_stats: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
+_stats: "OrderedDict[str, dict[str, Any]]" = _state.stats
 _section_tokens: int | None = None
 
 
@@ -204,7 +228,9 @@ def stats_report(session_id: str) -> str:
         return "Honey stats count per session: run /honey stats inside a chat session."
     s = _stats.get(session_id)
     if not s or not s["calls"]:
-        return "Honey: no model calls recorded for this session yet. Counting starts when Honey loads."
+        since = time.strftime("%H:%M", time.localtime(_state.started))
+        return (f"Honey: no model calls recorded for this session since {since}, when this Hermes process "
+                "first loaded Honey. A Hermes restart starts the count again.")
     since = "" if s["from_start"] else ", counted since Honey loaded"
     lines = [f"Honey, this session ({s['calls']} model calls{since}):"]
     if s["cuts"]:
@@ -230,7 +256,7 @@ def gc_terminal_output(output: str = "", command: str = "", env_type: str = "", 
     What is rewritten is decided by hooks/logcompress-entry.js, the same code the Claude
     Code hook runs. Fail-open: no node, a timeout or an error returns None."""
     global _gc_failure_logged
-    if _mode == "off" or not isinstance(output, str) or len(output) < GC_MIN_CHARS:
+    if _state.mode == "off" or not isinstance(output, str) or len(output) < GC_MIN_CHARS:
         return None
     # The stash and the restore command live on this machine. Another backend (docker, ssh)
     # cannot reach them, and background output arrives without its backend ("").
@@ -275,16 +301,15 @@ def gc_terminal_output(output: str = "", command: str = "", env_type: str = "", 
 
 
 def handle_command(raw_args: str, session_id: str = "") -> str:
-    global _mode
     arg = (raw_args or "").strip().lower()
     usage = f"Usage: /honey [{'|'.join(LEVELS)}|off|stats]"
     if arg == "stats":
         return stats_report(session_id)
     if not arg:
-        return f"Honey mode: {_mode or DEFAULT_MODE}. {usage}"
+        return f"Honey mode: {_state.mode or DEFAULT_MODE}. {usage}"
     if arg not in (*LEVELS, "off"):
         return usage
-    _mode = arg
+    _state.mode = arg
     if arg == "off":
         return "Honey off for this process: the system-prompt directive is suspended."
     return f"Honey mode set to {arg}."
@@ -307,7 +332,7 @@ def register(ctx: Any) -> None:
             if is_first_turn and not s["calls"]:
                 s["from_start"] = True
         # Hermes before cache-safe sections: carry the directive on each session's first turn.
-        first = is_first_turn and not has_sections and _mode != "off"
+        first = is_first_turn and not has_sections and _state.mode != "off"
         parts = [section_content()] if first else []
         if pin_line():
             parts.append(pin_line())
